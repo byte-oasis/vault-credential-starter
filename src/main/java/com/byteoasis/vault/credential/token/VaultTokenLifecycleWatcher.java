@@ -1,0 +1,164 @@
+package com.byteoasis.vault.credential.token;
+
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicReference;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import org.springframework.beans.factory.DisposableBean;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.SmartInitializingSingleton;
+import org.springframework.vault.authentication.AuthenticationEventPublisher;
+import org.springframework.vault.authentication.SessionManager;
+import org.springframework.vault.authentication.event.AfterLoginEvent;
+import org.springframework.vault.authentication.event.AfterLoginTokenRenewedEvent;
+import org.springframework.vault.authentication.event.AuthenticationErrorEvent;
+import org.springframework.vault.authentication.event.AuthenticationErrorListener;
+import org.springframework.vault.authentication.event.AuthenticationEvent;
+import org.springframework.vault.authentication.event.AuthenticationListener;
+import org.springframework.vault.authentication.event.LoginTokenExpiredEvent;
+import org.springframework.vault.support.VaultToken;
+
+/**
+ * Watches the Vault login token managed by Spring Vault's {@code LifecycleAwareSessionManager}.
+ * <ul>
+ * <li>Token renewal itself is performed by the session manager
+ * ({@code spring.cloud.vault.session.lifecycle.*}); this class logs renewals and failures.</li>
+ * <li>When the token reaches its max TTL ({@link LoginTokenExpiredEvent}) it eagerly re-authenticates
+ * (AppRole, Cert, ...) so a fresh token exists before the old one dies.</li>
+ * <li>After a re-login produced a <em>different</em> token, all {@link TokenChangeListener}s are notified,
+ * which lets the database rotator move its lease to the new token.</li>
+ * </ul>
+ */
+public class VaultTokenLifecycleWatcher implements SmartInitializingSingleton, DisposableBean {
+
+    private static final Logger log = LoggerFactory.getLogger(VaultTokenLifecycleWatcher.class);
+
+    private final ObjectProvider<SessionManager> sessionManagerProvider;
+
+    private final ObjectProvider<TokenChangeListener> listenerProvider;
+
+    private final boolean eagerRelogin;
+
+    private final AtomicReference<String> currentToken = new AtomicReference<>();
+
+    private final ExecutorService executor = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "vault-token-relogin");
+        thread.setDaemon(true);
+        return thread;
+    });
+
+    private volatile SessionManager sessionManager;
+
+    private volatile List<TokenChangeListener> listeners = List.of();
+
+    private final AuthenticationListener authenticationListener = this::onAuthenticationEvent;
+
+    private final AuthenticationErrorListener errorListener = this::onAuthenticationError;
+
+    public VaultTokenLifecycleWatcher(ObjectProvider<SessionManager> sessionManagerProvider,
+            ObjectProvider<TokenChangeListener> listenerProvider, boolean eagerRelogin) {
+        this.sessionManagerProvider = sessionManagerProvider;
+        this.listenerProvider = listenerProvider;
+        this.eagerRelogin = eagerRelogin;
+    }
+
+    @Override
+    public void afterSingletonsInstantiated() {
+        SessionManager manager = sessionManagerProvider.getIfAvailable();
+        if (manager == null) {
+            log.warn("No Vault SessionManager bean found; Vault token monitoring is disabled");
+            return;
+        }
+        if (!(manager instanceof AuthenticationEventPublisher eventPublisher)) {
+            log.warn("Vault SessionManager {} does not publish authentication events "
+                    + "(is spring.cloud.vault.session.lifecycle.enabled=false?). Token monitoring is disabled",
+                    manager.getClass().getName());
+            return;
+        }
+        this.sessionManager = manager;
+        this.listeners = listenerProvider.orderedStream().toList();
+
+        try {
+            VaultToken token = manager.getSessionToken();
+            if (token != null) {
+                currentToken.set(token.getToken());
+            }
+        }
+        catch (RuntimeException ex) {
+            log.warn("Unable to obtain the initial Vault token: {}", ex.getMessage());
+        }
+
+        eventPublisher.addAuthenticationListener(authenticationListener);
+        eventPublisher.addErrorListener(errorListener);
+        log.info("Vault token lifecycle monitoring active (eager re-login: {}, {} token change listener(s))",
+                eagerRelogin, listeners.size());
+    }
+
+    void onAuthenticationEvent(AuthenticationEvent event) {
+        if (sessionManager == null) {
+            return;
+        }
+        if (event instanceof AfterLoginEvent) {
+            handleLogin((VaultToken) event.getSource());
+        }
+        else if (event instanceof AfterLoginTokenRenewedEvent) {
+            log.debug("Vault token renewed");
+        }
+        else if (event instanceof LoginTokenExpiredEvent) {
+            log.info("Vault token can no longer be renewed (max TTL reached)"
+                    + (eagerRelogin ? "; re-authenticating now" : "; re-login deferred to next Vault request"));
+            if (eagerRelogin) {
+                executor.execute(this::relogin);
+            }
+        }
+    }
+
+    void onAuthenticationError(AuthenticationErrorEvent event) {
+        log.error("Vault authentication error ({})", event.getClass().getSimpleName(), event.getException());
+    }
+
+    private void relogin() {
+        SessionManager manager = this.sessionManager;
+        if (manager == null) {
+            return;
+        }
+        try {
+            manager.getSessionToken();
+        }
+        catch (RuntimeException ex) {
+            log.error("Vault re-login failed; database leases owned by the old token will be revoked when it expires",
+                    ex);
+        }
+    }
+
+    private void handleLogin(VaultToken token) {
+        if (token == null) {
+            return;
+        }
+        String newToken = token.getToken();
+        String previous = currentToken.getAndSet(newToken);
+        if (previous == null || previous.equals(newToken)) {
+            return;
+        }
+        log.info("Vault re-login completed with a new token; notifying {} listener(s)", listeners.size());
+        for (TokenChangeListener listener : listeners) {
+            try {
+                listener.onTokenChanged(token);
+            }
+            catch (RuntimeException ex) {
+                log.error("TokenChangeListener {} failed", listener.getClass().getName(), ex);
+            }
+        }
+    }
+
+    @Override
+    public void destroy() {
+        // the session manager is destroyed together with the context; just stop reacting to its events
+        this.sessionManager = null;
+        executor.shutdownNow();
+    }
+}
