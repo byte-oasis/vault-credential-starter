@@ -67,7 +67,8 @@ public class VaultCredentialAutoConfiguration {
                 log.warn("spring.cloud.vault.authentication=TOKEN cannot re-login when the token reaches its max TTL. "
                         + "Use APPROLE, CERT or another re-authenticating method in production.");
             }
-            return new VaultTokenLifecycleWatcher(sessionManager, listeners, properties.getToken().isEagerRelogin());
+            return new VaultTokenLifecycleWatcher(sessionManager, listeners, properties.getToken().isEagerRelogin(),
+                    properties.getToken().isRetainOnIoError());
         }
 
         @Bean
