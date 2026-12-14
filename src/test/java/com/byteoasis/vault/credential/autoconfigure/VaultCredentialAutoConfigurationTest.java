@@ -6,11 +6,14 @@ import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.vault.authentication.LifecycleAwareSessionManager;
 import org.springframework.vault.authentication.SessionManager;
+import org.springframework.vault.core.VaultOperations;
 import org.springframework.vault.core.lease.SecretLeaseContainer;
 import org.springframework.vault.support.VaultToken;
 
 import com.byteoasis.vault.credential.database.DatabaseCredentialRotator;
 import com.byteoasis.vault.credential.database.DatabaseCredentialUpdater;
+import com.byteoasis.vault.credential.database.StaticCredentialRefresher;
+import com.byteoasis.vault.credential.database.StaticRoleHikariPostProcessor;
 import com.byteoasis.vault.credential.token.VaultTokenLifecycleWatcher;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -72,6 +75,49 @@ class VaultCredentialAutoConfigurationTest {
         runner.withPropertyValues("vault.credential.token.enabled=false").run(context -> {
             assertThat(context).doesNotHaveBean(VaultTokenLifecycleWatcher.class);
             assertThat(context).hasSingleBean(DatabaseCredentialRotator.class);
+        });
+    }
+
+    @Test
+    void staticRoleUsesTheRefresherInsteadOfTheRotator() {
+        runner.withBean(VaultOperations.class, () -> mock(VaultOperations.class))
+            .withPropertyValues("spring.cloud.vault.database.static-role=true")
+            .run(context -> {
+                assertThat(context).doesNotHaveBean(DatabaseCredentialRotator.class);
+                assertThat(context).hasSingleBean(StaticCredentialRefresher.class);
+                assertThat(context).hasSingleBean(StaticRoleHikariPostProcessor.class);
+                assertThat(context.getBean(StaticCredentialRefresher.class).getPath())
+                    .isEqualTo("database/static-creds/my-app-rw");
+            });
+    }
+
+    @Test
+    void staticCredsPathSelectsStaticMode() {
+        runner.withBean(VaultOperations.class, () -> mock(VaultOperations.class))
+            .withPropertyValues("vault.credential.database.path=postgres/static-creds/legacy")
+            .run(context -> {
+                assertThat(context).doesNotHaveBean(DatabaseCredentialRotator.class);
+                assertThat(context.getBean(StaticCredentialRefresher.class).getPath())
+                    .isEqualTo("postgres/static-creds/legacy");
+            });
+    }
+
+    @Test
+    void authFailureRetryCanBeTurnedOff() {
+        runner.withBean(VaultOperations.class, () -> mock(VaultOperations.class))
+            .withPropertyValues("spring.cloud.vault.database.static-role=true",
+                    "vault.credential.database.static-role.retry-on-auth-failure=false")
+            .run(context -> {
+                assertThat(context).hasSingleBean(StaticCredentialRefresher.class);
+                assertThat(context).doesNotHaveBean(StaticRoleHikariPostProcessor.class);
+            });
+    }
+
+    @Test
+    void dynamicRoleHasNoStaticBeans() {
+        runner.run(context -> {
+            assertThat(context).doesNotHaveBean(StaticCredentialRefresher.class);
+            assertThat(context).doesNotHaveBean(StaticRoleHikariPostProcessor.class);
         });
     }
 

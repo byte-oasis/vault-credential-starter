@@ -1,6 +1,6 @@
 # vault-credential-starter
 
-A Spring Boot **4.2** / Java **21** starter that keeps your app's HashiCorp Vault **token** and **dynamic database credentials** alive for the whole life of the app. Credentials are swapped in HikariCP with no downtime.
+A Spring Boot **4.2** / Java **21** starter that keeps your app's HashiCorp Vault **token** and **database credentials** alive for the whole life of the app, from either a **dynamic role** (a new database user per lease) or a **static role** (one existing user whose password Vault rotates). Credentials are swapped in HikariCP with no downtime.
 
 Built on Spring Cloud Vault (`2026.0.x`). Add the dependency, configure Vault as usual, and the starter handles the lifecycle.
 
@@ -14,6 +14,8 @@ Built on Spring Cloud Vault (`2026.0.x`). Add the dependency, configure Vault as
 | DB lease at `max_ttl` | Nothing happens. The DB user expires and connections start failing | Switches to a **rotating** secret and pushes new credentials into HikariCP |
 | Token replaced by re-login | DB lease still belongs to the old token, so Vault **revokes it** when that token dies | DB credentials are **rotated under the new token** right away |
 | Pool update | Not handled | `HikariConfigMXBean` username/password swap + `softEvictConnections()` |
+| Static role: scheduled rotation | Password read once at startup; new connections fail after the first rotation | Re-reads `static-creds/<role>` just after each rotation (`ttl` + 2 s) and pushes the new password into HikariCP |
+| Static role: forced rotation | Same failure | A refused login (`28P01`) triggers a re-read and one retry of that connection; plus a check at least every 5 min |
 
 Every rotation publishes a `DatabaseCredentialsRotatedEvent` (username, lease id, TTL, reason; never the password).
 
@@ -37,6 +39,44 @@ sequenceDiagram
     App->>App: Hikari swap again
     Vault->>PG: DROP ROLE v-...-1 (old lease revoked)
 ```
+
+## Static roles
+
+A static role ties one existing database user to a `rotation_period`. When the period is up, Vault changes that user's password in the database and tells nobody. The answer from `static-creds/<role>` has **no lease**, only `ttl` (time to the next rotation), so Spring Vault's lease container never reads it again.
+
+With `spring.cloud.vault.database.static-role=true`, the starter uses a `StaticCredentialRefresher` instead of the dynamic-role rotator:
+
+```mermaid
+sequenceDiagram
+    participant Vault
+    participant Starter
+    participant Hikari as HikariCP pool
+    participant PG as PostgreSQL
+    Starter->>Vault: read database/static-creds/role
+    Vault-->>Starter: app_user / p1, ttl 24h
+    Starter->>Hikari: setUsername/setPassword (p1)
+    Note over Vault,PG: rotation_period is up
+    Vault->>PG: ALTER ROLE app_user PASSWORD p2
+    Note over Starter: ttl + 2 s later
+    Starter->>Vault: read database/static-creds/role
+    Vault-->>Starter: app_user / p2, ttl 24h
+    Starter->>Hikari: setPassword (p2) + softEvictConnections()
+    Note over Vault,PG: someone forces a rotation (p3)
+    Hikari->>PG: login with p2
+    PG-->>Hikari: 28P01 refused
+    Hikari->>Starter: (RetryOnAuthFailureDataSource) refused, re-read
+    Starter->>Vault: read database/static-creds/role
+    Vault-->>Starter: app_user / p3
+    Starter->>Hikari: setPassword (p3) + softEvictConnections()
+    Hikari->>PG: login with p3 (retried once)
+```
+
+- **Scheduled rotation:** reads again `ttl` + `read-after-rotation` (2 s) after each read, and at least every `max-check-interval` (5 min).
+- **Forced rotation:** the pool gets a small `RetryOnAuthFailureDataSource`. When a login is refused with SQLState class `28`, it asks the refresher to re-read Vault (at most every `min-reread-interval`, 10 s) and retries that one login with the new password.
+- **Vault unreachable:** the current password stays in use; reads are retried every `retry-interval` (30 s).
+- Open connections are never touched by a rotation: PostgreSQL checks passwords only at login. A `DatabaseCredentialsRotatedEvent` is published for every change (`leaseId` is `null` for static roles).
+
+The Vault token still matters: every read uses it. With a static role a lost token stays hidden until the next rotation.
 
 ## Installation
 
@@ -92,7 +132,7 @@ spring:
   datasource:
     url: jdbc:postgresql://pg-host:5432/mydb?sslmode=require
     hikari:
-      max-lifetime: 30m                  # keep below the role's default_ttl
+      max-lifetime: 1800000              # milliseconds (Hikari rejects "30m"); keep below the role's default_ttl
 
 # Starter options (all optional, defaults shown)
 vault:
@@ -113,12 +153,48 @@ vault:
 > [!IMPORTANT]
 > Keep the AppRole `secret_id` usable for the whole app lifetime (`secret_id_ttl=0` / `secret_id_num_uses=0`, ideally bound with `secret_id_bound_cidrs`), or have something rotate it. Re-login needs it every time the token reaches `token_max_ttl`.
 
+### Static role
+
+```yaml
+spring:
+  config:
+    import: vault://
+  cloud:
+    vault:
+      database:
+        enabled: true
+        static-role: true
+        backend: database
+        role: my-app-static
+  datasource:
+    url: jdbc:postgresql://pg-host:5432/mydb?sslmode=require   # username/password come from Vault
+    hikari:
+      max-lifetime: 1800000              # milliseconds
+
+vault:
+  credential:
+    database:
+      # path: database/static-creds/my-app-static   # a path with /static-creds/ also selects static mode
+      static-role:
+        read-after-rotation: 2s
+        max-check-interval: 5m
+        retry-interval: 30s
+        min-reread-interval: 10s
+        retry-on-auth-failure: true
+```
+
+```hcl
+# policy
+path "database/static-creds/my-app-static" { capabilities = ["read"] }
+```
+
 ## Extension points
 
 - **`DatabaseCredentialUpdater`**: register your own bean to handle several data sources or a non-Hikari pool. The default `HikariCredentialUpdater` updates the primary `DataSource`.
 - **`TokenChangeListener`**: get a callback after every Vault re-login.
 - **`DatabaseCredentialsRotatedEvent`**: an `@EventListener` hook for metrics and auditing.
 - **`DatabaseCredentialRotator#rotateNow(reason)`**: rotate on demand (for example from an admin endpoint).
+- **`StaticCredentialRefresher#refreshNow(reason)`**: re-read a static role on demand.
 
 ## Vault / PostgreSQL side (summary)
 
@@ -136,7 +212,6 @@ Dynamic users get only DML through the `app_rw` group role. Run schema migration
 ## Limitations
 
 - Supports one dynamic-credential path (the primary data source). For several databases, provide your own `DatabaseCredentialUpdater` or rotator.
-- Static roles (`static-creds/`) aren't leased, so this starter doesn't manage them.
 - The `spring.datasource.*` values in the `Environment` stay at the startup credentials. Only the live pool is updated.
 
 ## Build
