@@ -11,8 +11,8 @@
 
     <name>vault-credential-starter</name>
     <description>
-        Spring Boot starter that keeps HashiCorp Vault tokens and dynamic database credentials alive:
-        token renewal / eager re-login and zero-downtime HikariCP credential rotation.
+        Spring Boot starter that keeps HashiCorp Vault tokens and database credentials (dynamic or static roles)
+        alive: token renewal / eager re-login and zero-downtime HikariCP credential rotation.
     </description>
     <url>https://github.com/byte-oasis/vault-credential-starter</url>
 
@@ -89,6 +89,22 @@
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!-- End-to-end tests against real Vault and PostgreSQL (skipped when Docker is not available) -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-jdbc</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.postgresql</groupId>
+            <artifactId>postgresql</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>testcontainers</artifactId>
             <scope>test</scope>
         </dependency>
     </dependencies>
