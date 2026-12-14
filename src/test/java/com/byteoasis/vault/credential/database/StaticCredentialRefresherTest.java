@@ -90,6 +90,21 @@ class StaticCredentialRefresherTest {
     }
 
     @Test
+    void overdueRotationIsCheckedAgainSoonWithBackOff() {
+        vaultAnswers("p1", 0); // ttl reached 0 but Vault has not rotated yet
+        assertThat(refresher.readAndPlan("startup")).isEqualTo(Duration.ofSeconds(2));
+        assertThat(refresher.readAndPlan("scheduled")).isEqualTo(Duration.ofSeconds(4));
+        assertThat(refresher.readAndPlan("scheduled")).isEqualTo(Duration.ofSeconds(8));
+
+        vaultAnswers("p2", 86_400); // Vault caught up
+        assertThat(refresher.readAndPlan("scheduled")).isEqualTo(Duration.ofMinutes(5));
+        assertThat(applied).containsExactly("app_user:p1", "app_user:p2");
+
+        vaultAnswers("p2", 0);
+        assertThat(refresher.readAndPlan("scheduled")).isEqualTo(Duration.ofSeconds(4));
+    }
+
+    @Test
     void longTtlIsCappedAtTheMaxCheckInterval() {
         vaultAnswers("p1", 86_400);
         assertThat(refresher.readAndPlan("startup")).isEqualTo(Duration.ofMinutes(5));

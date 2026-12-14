@@ -57,6 +57,9 @@ public class StaticCredentialRefresher implements SmartInitializingSingleton, Di
 
     private volatile StaticCredentials current;
 
+    /** Reads in a row that found the rotation due ({@code ttl} 0) but the password not yet changed. */
+    private volatile int overdueReads;
+
     private ScheduledExecutorService executor;
 
     private ScheduledFuture<?> pending;
@@ -152,10 +155,17 @@ public class StaticCredentialRefresher implements SmartInitializingSingleton, Di
 
     Duration delayAfter(StaticCredentials credentials) {
         Duration max = settings.getMaxCheckInterval();
-        if (credentials == null || credentials.ttl() == null || credentials.ttl().isZero()) {
+        if (credentials == null || credentials.ttl() == null) {
             return max;
         }
-        Duration next = credentials.ttl().plus(settings.getReadAfterRotation());
+        Duration next;
+        if (credentials.ttl().isZero()) {
+            // Vault rotates a few seconds after ttl reaches 0; look again soon, backing off if it stays overdue
+            next = settings.getReadAfterRotation().multipliedBy(1L << Math.min(overdueReads, 16));
+        }
+        else {
+            next = credentials.ttl().plus(settings.getReadAfterRotation());
+        }
         return next.compareTo(max) < 0 ? next : max;
     }
 
@@ -176,6 +186,8 @@ public class StaticCredentialRefresher implements SmartInitializingSingleton, Di
                 seconds(data.get("ttl")), clock.instant());
         StaticCredentials previous = current;
         current = fresh;
+        boolean overdue = fresh.ttl() != null && fresh.ttl().isZero();
+        overdueReads = (overdue && fresh.sameSecretAs(previous)) ? overdueReads + 1 : 0;
         if (previous == null) {
             // Spring Cloud Vault configured the pool from the same role at startup; this makes sure it matches.
             updater.update(fresh.username(), fresh.password());
