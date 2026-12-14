@@ -8,7 +8,7 @@ Built on Spring Cloud Vault (`2026.0.x`). Add the dependency, configure Vault as
 
 | Concern | Spring Cloud Vault alone | With this starter |
 | --- | --- | --- |
-| Token renewal | Renewed until `token_max_ttl` | Same, plus logging of renewals and failures |
+| Token renewal | Renewed until `token_max_ttl`; one failed renewal (even a network blip) **drops the token** | Same, but a renewal that fails on a **network error keeps the token** and is retried at the next renewal; logging of renewals and failures |
 | Token at max TTL | Dropped. Re-login happens on the *next* Vault call | **Eager re-login** right away (AppRole, Cert, …) |
 | DB lease renewal | Renewed until the role's `max_ttl` | Same |
 | DB lease at `max_ttl` | Nothing happens. The DB user expires and connections start failing | Switches to a **rotating** secret and pushes new credentials into HikariCP |
@@ -141,6 +141,7 @@ vault:
     token:
       enabled: true
       eager-relogin: true
+      retain-on-io-error: true           # keep the token when a renewal fails on a network error
     database:
       enabled: true
       path:                              # default: ${backend}/creds/${role}

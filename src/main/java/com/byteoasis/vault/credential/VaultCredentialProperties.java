@@ -13,6 +13,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  *     enabled: true
  *     token:
  *       eager-relogin: true
+ *       retain-on-io-error: true
  *     database:
  *       enabled: true
  *       path: database/creds/my-app-rw   # defaults to ${spring.cloud.vault.database.backend}/creds/${spring.cloud.vault.database.role}
@@ -58,6 +59,20 @@ public class VaultCredentialProperties {
          * of waiting for the next Vault request.
          */
         private boolean eagerRelogin = true;
+
+        /**
+         * Keep the token when a renewal fails because Vault could not be reached, and try again at the next
+         * scheduled renewal, instead of Spring Vault's default of dropping it and logging in again.
+         */
+        private boolean retainOnIoError = true;
+
+        public boolean isRetainOnIoError() {
+            return retainOnIoError;
+        }
+
+        public void setRetainOnIoError(boolean retainOnIoError) {
+            this.retainOnIoError = retainOnIoError;
+        }
 
         public boolean isEnabled() {
             return enabled;
