@@ -14,8 +14,10 @@ import org.springframework.beans.factory.support.DefaultListableBeanFactory;
 import org.springframework.vault.authentication.LifecycleAwareSessionManager;
 import org.springframework.vault.authentication.SessionManager;
 import org.springframework.vault.authentication.event.AfterLoginEvent;
+import org.springframework.vault.authentication.event.AuthenticationErrorListener;
 import org.springframework.vault.authentication.event.AuthenticationListener;
 import org.springframework.vault.authentication.event.LoginTokenExpiredEvent;
+import org.springframework.vault.authentication.event.LoginTokenRenewalFailedEvent;
 import org.springframework.vault.VaultException;
 import org.springframework.vault.support.LeaseStrategy;
 import org.springframework.vault.support.VaultToken;
@@ -39,6 +41,8 @@ class VaultTokenLifecycleWatcherTest {
 
     private AuthenticationListener listener;
 
+    private AuthenticationErrorListener errorListener;
+
     @BeforeEach
     void setUp() {
         when(sessionManager.getSessionToken()).thenReturn(VaultToken.of("t1"));
@@ -54,6 +58,10 @@ class VaultTokenLifecycleWatcherTest {
         ArgumentCaptor<AuthenticationListener> captor = ArgumentCaptor.forClass(AuthenticationListener.class);
         verify(sessionManager).addAuthenticationListener(captor.capture());
         listener = captor.getValue();
+
+        ArgumentCaptor<AuthenticationErrorListener> errors = ArgumentCaptor.forClass(AuthenticationErrorListener.class);
+        verify(sessionManager).addErrorListener(errors.capture());
+        errorListener = errors.getValue();
     }
 
     @AfterEach
@@ -109,5 +117,39 @@ class VaultTokenLifecycleWatcherTest {
         listener.onAuthenticationEvent(new AfterLoginEvent(VaultToken.of("t9")));
         assertThat(changes).isEmpty();
         verify(sessionManager, times(1)).getSessionToken();
+    }
+
+    @Test
+    void refusedRenewalAtMaxTtlTriggersEagerRelogin() {
+        errorListener.onAuthenticationError(new LoginTokenRenewalFailedEvent(VaultToken.of("t1"),
+                new VaultException("Cannot renew token: Status 500 Internal Server Error past the max TTL, cannot renew")));
+        // once during startup, once for the eager re-login
+        verify(sessionManager, timeout(2000).times(2)).getSessionToken();
+    }
+
+    @Test
+    void renewalFailingOnNetworkErrorDoesNotRelogin() throws InterruptedException {
+        errorListener.onAuthenticationError(new LoginTokenRenewalFailedEvent(VaultToken.of("t1"),
+                new VaultException("Cannot renew token", new IOException("wrapped", new SocketTimeoutException("Read timed out")))));
+        Thread.sleep(300);
+        verify(sessionManager, times(1)).getSessionToken();
+    }
+
+    @Test
+    void refusedRenewalWithoutEagerReloginWaitsForNextRequest() throws InterruptedException {
+        LifecycleAwareSessionManager other = mock(LifecycleAwareSessionManager.class);
+        when(other.getSessionToken()).thenReturn(VaultToken.of("t1"));
+        DefaultListableBeanFactory beanFactory = new DefaultListableBeanFactory();
+        beanFactory.registerSingleton("sessionManager", other);
+        VaultTokenLifecycleWatcher lazy = new VaultTokenLifecycleWatcher(beanFactory.getBeanProvider(SessionManager.class),
+                beanFactory.getBeanProvider(TokenChangeListener.class), false, true);
+        lazy.afterSingletonsInstantiated();
+        ArgumentCaptor<AuthenticationErrorListener> errors = ArgumentCaptor.forClass(AuthenticationErrorListener.class);
+        verify(other).addErrorListener(errors.capture());
+        errors.getValue().onAuthenticationError(new LoginTokenRenewalFailedEvent(VaultToken.of("t1"),
+                new VaultException("Status 500 past the max TTL, cannot renew")));
+        Thread.sleep(300);
+        verify(other, times(1)).getSessionToken();
+        lazy.destroy();
     }
 }

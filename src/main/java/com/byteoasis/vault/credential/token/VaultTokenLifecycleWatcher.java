@@ -35,8 +35,10 @@ import org.springframework.vault.support.VaultToken;
  * scheduled renewal, instead of Spring Vault's default ({@code dropOnError}) of dropping it and logging in
  * again, which needs a login credential that may no longer be valid. Spring Cloud Vault has no property for
  * this.</li>
- * <li>When the token reaches its max TTL ({@link LoginTokenExpiredEvent}) it eagerly re-authenticates
- * (AppRole, Cert, ...) so a fresh token exists before the old one dies.</li>
+ * <li>When Spring Vault drops the token, it eagerly re-authenticates (AppRole, Cert, ...): both when a renewal
+ * returns a TTL at or below the expiry threshold ({@link LoginTokenExpiredEvent}) and when Vault refuses the
+ * renewal, as it does at the max TTL with 500 "past the max TTL, cannot renew" ({@link LoginTokenRenewalFailedEvent}
+ * that the lease strategy drops). Spring Vault itself would log in only at the next Vault request.</li>
  * <li>After a re-login produced a <em>different</em> token, all {@link TokenChangeListener}s are notified,
  * which lets the database rotator move its lease to the new token.</li>
  * </ul>
@@ -142,9 +144,23 @@ public class VaultTokenLifecycleWatcher implements SmartInitializingSingleton, D
     }
 
     void onAuthenticationError(AuthenticationErrorEvent event) {
-        if (event instanceof LoginTokenRenewalFailedEvent && !leaseStrategy.shouldDrop(event.getException())) {
-            log.warn("Vault token renewal failed with a network error; keeping the token and trying again at the "
-                    + "next scheduled renewal: {}", event.getException().getMessage());
+        if (sessionManager == null) {
+            return;
+        }
+        if (event instanceof LoginTokenRenewalFailedEvent) {
+            if (!leaseStrategy.shouldDrop(event.getException())) {
+                log.warn("Vault token renewal failed with a network error; keeping the token and trying again at "
+                        + "the next scheduled renewal: {}", event.getException().getMessage());
+                return;
+            }
+            // Spring Vault has dropped the token (e.g. 500 "past the max TTL, cannot renew" at the cap, or a
+            // revoked token) and schedules nothing more: without this, the next login waits for the next Vault call.
+            log.warn("Vault token renewal refused; the token was dropped"
+                    + (eagerRelogin ? ", re-authenticating now: {}" : ", re-login deferred to next Vault request: {}"),
+                    event.getException().getMessage());
+            if (eagerRelogin) {
+                executor.execute(this::relogin);
+            }
             return;
         }
         log.error("Vault authentication error ({})", event.getClass().getSimpleName(), event.getException());

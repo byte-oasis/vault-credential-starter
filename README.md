@@ -46,7 +46,7 @@ sequenceDiagram
     SV->>V: renew-self
     V-->>SV: 500 past the max TTL
     SV->>SV: drop token T1
-    St->>V: next read (within max-check-interval)
+    St->>SV: renewal refused: re-login now
     SV->>V: auth/cert/login
     V-->>SV: token T2, ttl 1h, max 24h
 ```
@@ -62,7 +62,7 @@ Open database connections are never affected by a rotation or a dropped token: P
 | Static role: forced rotation | Same failure | A refused login (SQLState class `28`) re-reads Vault and retries that login once |
 | Token renewal fails on a network error | Token **dropped** | Token **kept** and retried at the next renewal (it is still valid until its TTL runs out) |
 | Renewed token too short (≤ `expiry-threshold`) | Dropped; login on the next Vault call | Dropped; **logs in again right away** |
-| Renewal refused at the cap (`500 past the max TTL`) | Dropped; login on the next Vault call | Same; in static mode the next read comes within `max-check-interval` (5 min) |
+| Renewal refused at the cap (`500 past the max TTL`) | Dropped; login on the next Vault call | Dropped; **logs in again right away** |
 | Pool update | Not handled | `HikariConfigMXBean` username/password swap + `softEvictConnections()` |
 
 Every change publishes a `DatabaseCredentialsRotatedEvent` (username, TTL, reason; never the password; `leaseId` is `null` for static roles).
@@ -195,7 +195,7 @@ curl --cert service-cert.pem --key service-key.pem \
 | --- | --- | --- | --- |
 | `spring.cloud.vault.session.lifecycle.refresh-before-expiry` | `5s` | Spring Cloud Vault | Renew the token this long before it expires (`FixedTimeoutRefreshTrigger.nextExecution`: `ttl − 5 s`, at least 1 s) |
 | `spring.cloud.vault.session.lifecycle.expiry-threshold` | `7s` | Spring Cloud Vault | Drop a renewed token whose TTL is this or less (`LifecycleAwareSessionManager.doRenew`) |
-| `vault.credential.token.eager-relogin` | `true` | Starter | Log in again right away when the token is dropped for being too short |
+| `vault.credential.token.eager-relogin` | `true` | Starter | Log in again right away when Spring Vault drops the token (renewal too short, or refused) |
 | `vault.credential.token.retain-on-io-error` | `true` | Starter | Keep the token when a renewal fails with a network error |
 | `vault.credential.database.static-role.read-after-rotation` | `2s` | Starter | Re-read this long after `ttl` reaches 0; doubled while Vault is late |
 | `vault.credential.database.static-role.max-check-interval` | `5m` | Starter | Never wait longer than this between reads |
@@ -221,7 +221,7 @@ return next.compareTo(maxCheckInterval) < 0 ? next : maxCheckInterval;         /
 | --- | --- | --- |
 | `Read static role 'database/static-creds/app-static' (user app_user); next read in …` | Startup and after each rotation | Yes |
 | `Renewing token` | Every hour | Yes |
-| `Cannot renew token: Status 500 … past the max TTL, cannot renew` | Once a day, at the 24 h cap | Yes, a certificate login follows on the next Vault call |
+| `Cannot renew token: Status 500 … past the max TTL, cannot renew` | Once a day, at the 24 h cap | Yes, followed by `Vault token renewal refused; the token was dropped, re-authenticating now` and a certificate login |
 | `Token TTL exceeded validity TTL threshold. Dropping token.` | At the cap, when Vault answers with a short TTL instead | Yes, followed by `re-authenticating now` |
 | `Vault token renewal failed with a network error; keeping the token …` | Vault briefly unreachable | Yes, if it recovers before the token expires |
 | Login errors such as `invalid certificate` | Certificate expired or name not allowed | **No**: renew the certificate or fix the role |
