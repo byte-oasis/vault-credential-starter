@@ -1,4 +1,4 @@
-package com.byteoasis.vault.credential.database;
+package com.byteoasis.vault.credential.database.staticrole;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -20,6 +20,8 @@ import org.springframework.vault.core.VaultOperations;
 import org.springframework.vault.support.VaultResponse;
 
 import com.byteoasis.vault.credential.VaultCredentialProperties;
+import com.byteoasis.vault.credential.database.DatabaseCredentialUpdater;
+import com.byteoasis.vault.credential.database.DatabaseCredentialsRotatedEvent;
 
 /**
  * Keeps the password of a Vault <b>static role</b> current in the connection pool.

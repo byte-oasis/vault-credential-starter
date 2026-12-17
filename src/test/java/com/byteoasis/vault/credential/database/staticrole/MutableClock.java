@@ -1,4 +1,4 @@
-package com.byteoasis.vault.credential.database;
+package com.byteoasis.vault.credential.database.staticrole;
 
 import java.time.Clock;
 import java.time.Duration;

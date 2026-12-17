@@ -10,10 +10,10 @@ import org.springframework.vault.core.VaultOperations;
 import org.springframework.vault.core.lease.SecretLeaseContainer;
 import org.springframework.vault.support.VaultToken;
 
-import com.byteoasis.vault.credential.database.DatabaseCredentialRotator;
+import com.byteoasis.vault.credential.database.dynamic.DatabaseCredentialRotator;
 import com.byteoasis.vault.credential.database.DatabaseCredentialUpdater;
-import com.byteoasis.vault.credential.database.StaticCredentialRefresher;
-import com.byteoasis.vault.credential.database.StaticRoleHikariPostProcessor;
+import com.byteoasis.vault.credential.database.staticrole.StaticCredentialRefresher;
+import com.byteoasis.vault.credential.database.staticrole.StaticRoleHikariPostProcessor;
 import com.byteoasis.vault.credential.token.VaultTokenLifecycleWatcher;
 
 import static org.assertj.core.api.Assertions.assertThat;

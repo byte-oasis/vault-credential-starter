@@ -1,4 +1,4 @@
-package com.byteoasis.vault.credential.database;
+package com.byteoasis.vault.credential.database.staticrole;
 
 import com.zaxxer.hikari.HikariDataSource;
 import org.slf4j.Logger;
