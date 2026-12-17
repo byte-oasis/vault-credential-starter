@@ -67,6 +67,36 @@ Open database connections are never affected by a rotation or a dropped token: P
 
 Every change publishes a `DatabaseCredentialsRotatedEvent` (username, TTL, reason; never the password; `leaseId` is `null` for static roles).
 
+## Package layout
+
+```
+com.byteoasis.vault.credential
+├── VaultCredentialProperties                 vault.credential.* settings
+├── token/                                    the Vault login token
+│   ├── VaultTokenLifecycleWatcher            keep on network errors, log in again when dropped
+│   └── TokenChangeListener                   callback after a new login
+├── database/                                 shared by both modes
+│   ├── DatabaseCredentialUpdater             apply new credentials to the pool
+│   ├── HikariCredentialUpdater               default: Hikari setUsername/setPassword + softEvict
+│   ├── DatabaseCredentialsRotatedEvent       published on every change
+│   ├── staticrole/                           one user, password rotated by Vault
+│   │   ├── StaticCredentialRefresher         re-read static-creds after each rotation
+│   │   ├── StaticCredentials                 username, password, ttl
+│   │   ├── RetryOnAuthFailureDataSource      refused login → re-read → retry once
+│   │   └── StaticRoleHikariPostProcessor     puts the wrapper into Hikari
+│   └── dynamic/                              a new user per lease
+│       └── DatabaseCredentialRotator         rotate at max TTL and after a new login
+└── autoconfigure/                            one configuration per concern
+    ├── VaultCredentialAutoConfiguration      entry point, imports the four below
+    ├── TokenConfiguration
+    ├── StaticRoleConfiguration
+    ├── DynamicRoleConfiguration
+    ├── HikariConfiguration
+    └── DatabaseRole                          static or dynamic? which path?
+```
+
+Only one of `staticrole` and `dynamic` is active in an app, chosen by `spring.cloud.vault.database.static-role` (or a `path` containing `/static-creds/`).
+
 ## Installation
 
 The artifact is published to GitHub Packages:

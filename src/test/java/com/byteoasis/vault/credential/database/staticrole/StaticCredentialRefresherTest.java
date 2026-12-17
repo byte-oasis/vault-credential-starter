@@ -1,4 +1,4 @@
-package com.byteoasis.vault.credential.database;
+package com.byteoasis.vault.credential.database.staticrole;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -15,6 +15,7 @@ import org.springframework.vault.core.VaultOperations;
 import org.springframework.vault.support.VaultResponse;
 
 import com.byteoasis.vault.credential.VaultCredentialProperties;
+import com.byteoasis.vault.credential.database.DatabaseCredentialsRotatedEvent;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;

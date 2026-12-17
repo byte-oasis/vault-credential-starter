@@ -1,4 +1,4 @@
-package com.byteoasis.vault.credential.database;
+package com.byteoasis.vault.credential.database.dynamic;
 
 import java.time.Duration;
 import java.util.Map;
@@ -23,6 +23,8 @@ import org.springframework.vault.support.VaultToken;
 
 import com.byteoasis.vault.credential.VaultCredentialProperties;
 import com.byteoasis.vault.credential.token.TokenChangeListener;
+import com.byteoasis.vault.credential.database.DatabaseCredentialUpdater;
+import com.byteoasis.vault.credential.database.DatabaseCredentialsRotatedEvent;
 
 /**
  * Keeps dynamic database credentials valid for the lifetime of the application.

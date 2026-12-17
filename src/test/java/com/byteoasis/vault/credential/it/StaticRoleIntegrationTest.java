@@ -27,7 +27,7 @@ import org.springframework.context.event.EventListener;
 import org.springframework.vault.core.VaultOperations;
 
 import com.byteoasis.vault.credential.database.DatabaseCredentialsRotatedEvent;
-import com.byteoasis.vault.credential.database.StaticCredentialRefresher;
+import com.byteoasis.vault.credential.database.staticrole.StaticCredentialRefresher;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
