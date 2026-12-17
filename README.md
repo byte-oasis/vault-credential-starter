@@ -1,82 +1,71 @@
 # vault-credential-starter
 
-A Spring Boot **4.2** / Java **21** starter that keeps your app's HashiCorp Vault **token** and **database credentials** alive for the whole life of the app, from either a **dynamic role** (a new database user per lease) or a **static role** (one existing user whose password Vault rotates). Credentials are swapped in HikariCP with no downtime.
+A Spring Boot **4.2** / Java **21** starter that keeps a HashiCorp Vault **token** and the **database password** it reads alive for the whole life of the app, and swaps new credentials into HikariCP with no downtime.
 
-Built on Spring Cloud Vault (`2026.0.x`). Add the dependency, configure Vault as usual, and the starter handles the lifecycle.
+This README describes the recommended setup:
 
-## What it does
+- The app logs in to Vault with a **client certificate** (`authentication: CERT`). A certificate can be used any number of times, so logging in again always works.
+- The token lasts **1 h** and is renewed every hour, up to a **24 h** cap. Then the app logs in again.
+- The database password comes from a **static role**: one existing PostgreSQL user whose password Vault rotates every **1 h**.
 
-| Concern | Spring Cloud Vault alone | With this starter |
-| --- | --- | --- |
-| Token renewal | Renewed until `token_max_ttl`; one failed renewal (even a network blip) **drops the token** | Same, but a renewal that fails on a **network error keeps the token** and is retried at the next renewal; logging of renewals and failures |
-| Token at max TTL | Dropped. Re-login happens on the *next* Vault call | **Eager re-login** right away (AppRole, Cert, …) |
-| DB lease renewal | Renewed until the role's `max_ttl` | Same |
-| DB lease at `max_ttl` | Nothing happens. The DB user expires and connections start failing | Switches to a **rotating** secret and pushes new credentials into HikariCP |
-| Token replaced by re-login | DB lease still belongs to the old token, so Vault **revokes it** when that token dies | DB credentials are **rotated under the new token** right away |
-| Pool update | Not handled | `HikariConfigMXBean` username/password swap + `softEvictConnections()` |
-| Static role: scheduled rotation | Password read once at startup; new connections fail after the first rotation | Re-reads `static-creds/<role>` just after each rotation (`ttl` + 2 s) and pushes the new password into HikariCP |
-| Static role: forced rotation | Same failure | A refused login (`28P01`) triggers a re-read and one retry of that connection; plus a check at least every 5 min |
+Dynamic roles (a new database user per lease) are still supported; see [Dynamic roles](#dynamic-roles).
 
-Every rotation publishes a `DatabaseCredentialsRotatedEvent` (username, lease id, TTL, reason; never the password).
+## Two clocks
+
+The app runs two independent clocks. Neither depends on the other.
+
+| Clock | Who drives it | Every | What happens |
+| --- | --- | --- | --- |
+| Token | Spring Vault (`LifecycleAwareSessionManager`) | 1 h, 5 s before expiry | `auth/token/renew-self`; once a day the 24 h cap is reached and the app logs in again with its certificate |
+| Password | Vault (rotation queue) and this starter (`StaticCredentialRefresher`) | 1 h (`rotation_period`) | Vault runs `ALTER USER … PASSWORD`; the starter reads `static-creds/<role>` 2 s later and updates Hikari |
 
 ```mermaid
 sequenceDiagram
-    participant App
-    participant Vault
+    participant SV as Spring Vault
+    participant St as Starter
+    participant V as Vault
+    participant H as HikariCP
     participant PG as PostgreSQL
-    App->>Vault: login (AppRole)
-    App->>Vault: read database/creds/role (lease L1, token T1)
-    Vault->>PG: CREATE ROLE v-...-1
-    loop until max_ttl
-        App->>Vault: renew token T1 / lease L1
+    SV->>V: auth/cert/login (client.p12)
+    V-->>SV: token T1, ttl 1h, max 24h
+    St->>V: read database/static-creds/app-static (T1)
+    V-->>St: app_user / p1, ttl 41m
+    St->>H: setUsername/setPassword(p1)
+    H->>PG: login app_user / p1
+    loop every hour
+        SV->>V: renew-self (5 s before expiry)
+        V-->>SV: ttl 1h
     end
-    Vault-->>App: L1 cannot be renewed (max_ttl)
-    App->>Vault: read database/creds/role (lease L2)
-    App->>App: Hikari setUsername/setPassword + softEvict
-    Vault-->>App: T1 cannot be renewed (token max TTL)
-    App->>Vault: re-login (token T2)
-    App->>Vault: rotate: read database/creds/role under T2
-    App->>App: Hikari swap again
-    Vault->>PG: DROP ROLE v-...-1 (old lease revoked)
+    Note over V,PG: rotation_period is up
+    V->>PG: ALTER USER app_user PASSWORD p2
+    Note over St: ttl + 2 s
+    St->>V: read static-creds
+    V-->>St: app_user / p2, ttl 60m
+    St->>H: setPassword(p2) + softEvictConnections()
+    Note over SV,V: 24 h cap reached
+    SV->>V: renew-self
+    V-->>SV: 500 past the max TTL
+    SV->>SV: drop token T1
+    St->>V: next read (within max-check-interval)
+    SV->>V: auth/cert/login
+    V-->>SV: token T2, ttl 1h, max 24h
 ```
 
-## Static roles
+Open database connections are never affected by a rotation or a dropped token: PostgreSQL checks the password only at login, and the Vault token is used only to talk to Vault. A request that needs a connection while the token is being replaced still gets one.
 
-A static role ties one existing database user to a `rotation_period`. When the period is up, Vault changes that user's password in the database and tells nobody. The answer from `static-creds/<role>` has **no lease**, only `ttl` (time to the next rotation), so Spring Vault's lease container never reads it again.
+## What the starter adds
 
-With `spring.cloud.vault.database.static-role=true`, the starter uses a `StaticCredentialRefresher` instead of the dynamic-role rotator:
+| Situation | Spring Cloud Vault alone | With this starter |
+| --- | --- | --- |
+| Static role: scheduled rotation | Password read once at startup; new connections fail after the first rotation | Re-reads `static-creds/<role>` `ttl` + 2 s after each read, at least every 5 min, and pushes the new password into HikariCP |
+| Static role: Vault a little late | — | `ttl` is 0 but the password hasn't changed yet: tries again after 2, 4, 8 s … |
+| Static role: forced rotation | Same failure | A refused login (SQLState class `28`) re-reads Vault and retries that login once |
+| Token renewal fails on a network error | Token **dropped** | Token **kept** and retried at the next renewal (it is still valid until its TTL runs out) |
+| Renewed token too short (≤ `expiry-threshold`) | Dropped; login on the next Vault call | Dropped; **logs in again right away** |
+| Renewal refused at the cap (`500 past the max TTL`) | Dropped; login on the next Vault call | Same; in static mode the next read comes within `max-check-interval` (5 min) |
+| Pool update | Not handled | `HikariConfigMXBean` username/password swap + `softEvictConnections()` |
 
-```mermaid
-sequenceDiagram
-    participant Vault
-    participant Starter
-    participant Hikari as HikariCP pool
-    participant PG as PostgreSQL
-    Starter->>Vault: read database/static-creds/role
-    Vault-->>Starter: app_user / p1, ttl 24h
-    Starter->>Hikari: setUsername/setPassword (p1)
-    Note over Vault,PG: rotation_period is up
-    Vault->>PG: ALTER ROLE app_user PASSWORD p2
-    Note over Starter: ttl + 2 s later
-    Starter->>Vault: read database/static-creds/role
-    Vault-->>Starter: app_user / p2, ttl 24h
-    Starter->>Hikari: setPassword (p2) + softEvictConnections()
-    Note over Vault,PG: someone forces a rotation (p3)
-    Hikari->>PG: login with p2
-    PG-->>Hikari: 28P01 refused
-    Hikari->>Starter: (RetryOnAuthFailureDataSource) refused, re-read
-    Starter->>Vault: read database/static-creds/role
-    Vault-->>Starter: app_user / p3
-    Starter->>Hikari: setPassword (p3) + softEvictConnections()
-    Hikari->>PG: login with p3 (retried once)
-```
-
-- **Scheduled rotation:** reads again `ttl` + `read-after-rotation` (2 s) after each read, and at least every `max-check-interval` (5 min).
-- **Forced rotation:** the pool gets a small `RetryOnAuthFailureDataSource`. When a login is refused with SQLState class `28`, it asks the refresher to re-read Vault (at most every `min-reread-interval`, 10 s) and retries that one login with the new password.
-- **Vault unreachable:** the current password stays in use; reads are retried every `retry-interval` (30 s).
-- Open connections are never touched by a rotation: PostgreSQL checks passwords only at login. A `DatabaseCredentialsRotatedEvent` is published for every change (`leaseId` is `null` for static roles).
-
-The Vault token still matters: every read uses it. With a static role a lost token stays hidden until the next rotation.
+Every change publishes a `DatabaseCredentialsRotatedEvent` (username, TTL, reason; never the password; `leaseId` is `null` for static roles).
 
 ## Installation
 
@@ -99,62 +88,62 @@ The artifact is published to GitHub Packages:
 
 > GitHub Packages requires authentication even for public packages. Add a `github-byte-oasis` server with a PAT (`read:packages`) to `~/.m2/settings.xml`.
 
-The starter brings `spring-cloud-starter-vault-config` and `spring-cloud-vault-config-databases` with it. Your app still needs a JDBC driver and `spring-boot-starter-jdbc` (or `-data-jpa`). Import the Spring Cloud BOM `2026.0.x` in the consuming app so the versions line up.
+The starter brings `spring-cloud-starter-vault-config` and `spring-cloud-vault-config-databases` with it. Your app still needs a JDBC driver and `spring-boot-starter-jdbc` (or `-data-jpa`). Import the Spring Cloud BOM `2026.0.x` so the versions line up.
 
-## Configuration (consuming app)
+## Setup
 
-```yaml
-spring:
-  config:
-    import: vault://
-  cloud:
-    vault:
-      uri: https://vault.internal:8200
-      authentication: APPROLE            # must be able to re-login; TOKEN cannot
-      app-role:
-        role-id: ${VAULT_ROLE_ID}
-        secret-id: ${VAULT_SECRET_ID}
-      session:
-        lifecycle:
-          enabled: true
-          refresh-before-expiry: 1m      # renew the token well before it expires
-          expiry-threshold: 2m           # treat token as expired 2m before max TTL -> re-login in time
-      config:
-        lifecycle:
-          enabled: true
-          min-renewal: 30s
-          expiry-threshold: 5m           # rotate DB credentials 5m before the lease dies
-          lease-strategy: retain-on-error
-      database:
-        enabled: true
-        backend: database
-        role: my-app-rw
-  datasource:
-    url: jdbc:postgresql://pg-host:5432/mydb?sslmode=require
-    hikari:
-      max-lifetime: 1800000              # milliseconds (Hikari rejects "30m"); keep below the role's default_ttl
+### 1. The VM's client certificate
 
-# Starter options (all optional, defaults shown)
-vault:
-  credential:
-    enabled: true
-    token:
-      enabled: true
-      eager-relogin: true
-      retain-on-io-error: true           # keep the token when a renewal fails on a network error
-    database:
-      enabled: true
-      path:                              # default: ${backend}/creds/${role}
-      username-key: username
-      password-key: password
-      rotate-on-lease-expiry: true
-      rotate-on-token-change: true
+One leaf certificate per VM, signed by a CA that the Vault cert role trusts. Generate the key on the VM so it never leaves it.
+
+| Property | Value |
+| --- | --- |
+| Basic constraints | `CA:FALSE` |
+| Extended key usage | `clientAuth` (a server-only certificate is rejected) |
+| Subject / SAN | the VM's FQDN, matching the role's `allowed_dns_sans` |
+| Key | RSA 2048/3072 or ECDSA P-256 |
+| Validity | 1 year or less, with a renewal reminder |
+
+```bash
+# check the files, and that key and certificate belong together
+openssl x509 -in service-cert.pem -noout -subject -issuer -ext basicConstraints,extendedKeyUsage
+openssl x509 -in service-cert.pem -noout -pubkey | openssl sha256
+openssl pkey -in service-key.pem -pubout | openssl sha256          # must print the same
+
+# bundle key, certificate and CA chain for Java
+install -d -m 0750 -o root -g appuser /etc/myapp/vault
+openssl pkcs12 -export -inkey service-key.pem -in service-cert.pem \
+  -certfile ca-chain.pem -name vault-client -out /etc/myapp/vault/client.p12
+chown root:appuser /etc/myapp/vault/client.p12 && chmod 0440 /etc/myapp/vault/client.p12
 ```
 
-> [!IMPORTANT]
-> Keep the AppRole `secret_id` usable for the whole app lifetime (`secret_id_ttl=0` / `secret_id_num_uses=0`, ideally bound with `secret_id_bound_cidrs`), or have something rotate it. Re-login needs it every time the token reaches `token_max_ttl`.
+### 2. Vault
 
-### Static role
+```bash
+# certificate login: trust the CA, allow only the app's VMs, 1 h token capped at 24 h
+vault write auth/cert/certs/app \
+    certificate=@app-ca.pem \
+    allowed_dns_sans="app01.example.internal,app02.example.internal" \
+    token_policies=app \
+    token_ttl=1h token_max_ttl=24h \
+    token_bound_cidrs="10.0.0.11/32,10.0.0.12/32"
+
+# static role: one existing user, password rotated every hour
+vault write database/static-roles/app-static \
+    db_name=app-postgres username=app_user rotation_period=1h \
+    rotation_statements="ALTER USER \"{{name}}\" WITH PASSWORD '{{password}}';"
+```
+
+```hcl
+# policy "app"
+path "database/static-creds/app-static" { capabilities = ["read"] }
+```
+
+- `token_max_ttl` must be **larger** than `token_ttl`. If they are equal, the first renewal already fails.
+- Never use `*` for the allowed names: with a company-wide CA, any machine with a certificate could log in.
+- Configure the database connection with `sslmode=verify-full`: the new password travels inside the `ALTER USER` statement.
+
+### 3. The app
 
 ```yaml
 spring:
@@ -162,63 +151,145 @@ spring:
     import: vault://
   cloud:
     vault:
+      uri: https://vault.example.internal:8200
+      namespace: <namespace>                   # Vault Enterprise only
+      authentication: CERT
+      ssl:
+        cert-auth-path: cert
+        key-store: file:/etc/myapp/vault/client.p12
+        key-store-password: ${VAULT_KEYSTORE_PASSWORD}   # from a root-only EnvironmentFile
+        key-store-type: PKCS12
+      session:
+        lifecycle:
+          enabled: true                        # required: renews the token
+          refresh-before-expiry: 5s            # default
+          expiry-threshold: 7s                 # default; keep it above refresh-before-expiry
       database:
         enabled: true
         static-role: true
         backend: database
-        role: my-app-static
+        role: app-static
   datasource:
-    url: jdbc:postgresql://pg-host:5432/mydb?sslmode=require   # username/password come from Vault
+    url: jdbc:postgresql://db.example.internal:5432/appdb?sslmode=verify-full   # username/password come from Vault
     hikari:
-      max-lifetime: 1800000              # milliseconds
+      max-lifetime: 1800000                    # milliseconds (Hikari rejects "30m")
+```
 
+### 4. Test from the VM
+
+```bash
+curl --cert service-cert.pem --key service-key.pem \
+  -H "X-Vault-Namespace: <namespace>" \
+  -X POST -d '{"name":"app"}' https://vault.example.internal:8200/v1/auth/cert/login
+```
+
+| You see | It means |
+| --- | --- |
+| A token with `lease_duration: 3600` | Working |
+| `invalid certificate or no client certificate supplied` | Vault doesn't trust the CA, or the VM's name isn't allowed |
+| `client certificate must be supplied` | Something between the VM and Vault ends TLS |
+
+## Settings
+
+| Property | Default | Owner | What it does |
+| --- | --- | --- | --- |
+| `spring.cloud.vault.session.lifecycle.refresh-before-expiry` | `5s` | Spring Cloud Vault | Renew the token this long before it expires (`FixedTimeoutRefreshTrigger.nextExecution`: `ttl − 5 s`, at least 1 s) |
+| `spring.cloud.vault.session.lifecycle.expiry-threshold` | `7s` | Spring Cloud Vault | Drop a renewed token whose TTL is this or less (`LifecycleAwareSessionManager.doRenew`) |
+| `vault.credential.token.eager-relogin` | `true` | Starter | Log in again right away when the token is dropped for being too short |
+| `vault.credential.token.retain-on-io-error` | `true` | Starter | Keep the token when a renewal fails with a network error |
+| `vault.credential.database.static-role.read-after-rotation` | `2s` | Starter | Re-read this long after `ttl` reaches 0; doubled while Vault is late |
+| `vault.credential.database.static-role.max-check-interval` | `5m` | Starter | Never wait longer than this between reads |
+| `vault.credential.database.static-role.retry-interval` | `30s` | Starter | Retry a read that failed (Vault unreachable) |
+| `vault.credential.database.static-role.min-reread-interval` | `10s` | Starter | Rate limit for re-reads triggered by refused logins |
+| `vault.credential.database.static-role.retry-on-auth-failure` | `true` | Starter | Wrap the pool's data source to re-read and retry once on SQLState class `28` |
+| `vault.credential.database.path` | `${backend}/static-creds/${role}` | Starter | Override the read path; a path containing `/static-creds/` also selects static mode |
+
+How the read delay is computed (`StaticCredentialRefresher.delayAfter`):
+
+```java
+if (credentials.ttl().isZero()) {
+    next = readAfterRotation.multipliedBy(1L << Math.min(overdueReads, 16));   // 2 s, 4 s, 8 s …
+} else {
+    next = credentials.ttl().plus(readAfterRotation);                          // ttl + 2 s
+}
+return next.compareTo(maxCheckInterval) < 0 ? next : maxCheckInterval;         // at most 5 min
+```
+
+## Logs you will see
+
+| Log | When | Normal? |
+| --- | --- | --- |
+| `Read static role 'database/static-creds/app-static' (user app_user); next read in …` | Startup and after each rotation | Yes |
+| `Renewing token` | Every hour | Yes |
+| `Cannot renew token: Status 500 … past the max TTL, cannot renew` | Once a day, at the 24 h cap | Yes, a certificate login follows on the next Vault call |
+| `Token TTL exceeded validity TTL threshold. Dropping token.` | At the cap, when Vault answers with a short TTL instead | Yes, followed by `re-authenticating now` |
+| `Vault token renewal failed with a network error; keeping the token …` | Vault briefly unreachable | Yes, if it recovers before the token expires |
+| Login errors such as `invalid certificate` | Certificate expired or name not allowed | **No**: renew the certificate or fix the role |
+
+Set `logging.level.org.springframework.vault.authentication=DEBUG` to see the TTL values in the drop message.
+
+## Lease or TTL
+
+A **TTL** is a duration. A **lease** is Vault's record of something it lent out, with a `lease_id`, so it can be renewed or revoked. A static role has **no lease**: `static-creds/<role>` returns only `ttl`, the time until the next rotation, and there is nothing to renew or revoke. That is why Spring Cloud Vault's lease container can't follow a static role, and why this starter schedules its own re-read. The token is the one lease-like thing in this setup (renewed with `renew-self`; its `lease_id` is empty).
+
+## Dynamic roles
+
+With `spring.cloud.vault.database.static-role` unset or `false`, the starter works with a dynamic role: `creds/<role>` returns a new database user with a lease.
+
+| Situation | Spring Cloud Vault alone | With this starter |
+| --- | --- | --- |
+| Lease renewal | Renewed until the role's `max_ttl` | Same |
+| Lease at `max_ttl` | Nothing happens; the user expires and connections fail | Switches to a **rotating** secret and pushes new credentials into HikariCP |
+| Token replaced by a new login | The lease still belongs to the old token, so Vault **revokes it** when that token dies | Credentials are **rotated under the new token** right away |
+
+```yaml
+spring:
+  cloud:
+    vault:
+      config:
+        lifecycle:
+          enabled: true
+          min-renewal: 30s
+          expiry-threshold: 5m          # rotate 5 min before the lease dies
+          lease-strategy: retain-on-error
+      database:
+        enabled: true
+        backend: database
+        role: app-rw
 vault:
   credential:
     database:
-      # path: database/static-creds/my-app-static   # a path with /static-creds/ also selects static mode
-      static-role:
-        read-after-rotation: 2s
-        max-check-interval: 5m
-        retry-interval: 30s
-        min-reread-interval: 10s
-        retry-on-auth-failure: true
+      rotate-on-lease-expiry: true
+      rotate-on-token-change: true
 ```
-
-```hcl
-# policy
-path "database/static-creds/my-app-static" { capabilities = ["read"] }
-```
-
-## Extension points
-
-- **`DatabaseCredentialUpdater`**: register your own bean to handle several data sources or a non-Hikari pool. The default `HikariCredentialUpdater` updates the primary `DataSource`.
-- **`TokenChangeListener`**: get a callback after every Vault re-login.
-- **`DatabaseCredentialsRotatedEvent`**: an `@EventListener` hook for metrics and auditing.
-- **`DatabaseCredentialRotator#rotateNow(reason)`**: rotate on demand (for example from an admin endpoint).
-- **`StaticCredentialRefresher#refreshNow(reason)`**: re-read a static role on demand.
-
-## Vault / PostgreSQL side (summary)
 
 ```bash
-vault write database/roles/my-app-rw db_name=my-postgres default_ttl=1h max_ttl=24h \
+vault write database/roles/app-rw db_name=app-postgres default_ttl=1h max_ttl=24h \
   creation_statements="CREATE ROLE \"{{name}}\" WITH LOGIN PASSWORD '{{password}}' VALID UNTIL '{{expiration}}' IN ROLE app_rw;" \
   renew_statements="ALTER ROLE \"{{name}}\" VALID UNTIL '{{expiration}}';" \
   revocation_statements="REVOKE app_rw FROM \"{{name}}\"; DROP ROLE IF EXISTS \"{{name}}\";"
-
-vault write auth/approle/role/my-app token_policies=my-app-policy token_ttl=1h token_max_ttl=24h
 ```
 
-Dynamic users get only DML through the `app_rw` group role. Run schema migrations with a persistent owner role so `DROP ROLE` never hits object-ownership errors. On PostgreSQL 16+, run `GRANT app_rw TO vault_admin WITH ADMIN OPTION`.
+Dynamic users get only DML through the `app_rw` group role. Run schema migrations (and tools that create their own tables, such as Activiti with `database-schema-update`) with a persistent owner role, so `DROP ROLE` never hits object-ownership errors. On PostgreSQL 16+, run `GRANT app_rw TO vault_admin WITH ADMIN OPTION`.
+
+## Extension points
+
+- **`DatabaseCredentialUpdater`**: your own bean for several data sources or a non-Hikari pool. The default `HikariCredentialUpdater` updates the primary `DataSource`.
+- **`TokenChangeListener`**: a callback after every new Vault login.
+- **`DatabaseCredentialsRotatedEvent`**: an `@EventListener` hook for metrics and auditing.
+- **`StaticCredentialRefresher#refreshNow(reason)`**: re-read a static role on demand.
+- **`DatabaseCredentialRotator#rotateNow(reason)`**: rotate dynamic credentials on demand.
 
 ## Limitations
 
-- Supports one dynamic-credential path (the primary data source). For several databases, provide your own `DatabaseCredentialUpdater` or rotator.
-- The `spring.datasource.*` values in the `Environment` stay at the startup credentials. Only the live pool is updated.
+- One credential path (the primary data source). For several databases, provide your own `DatabaseCredentialUpdater`.
+- The `spring.datasource.*` values in the `Environment` keep the startup credentials. Only the live pool is updated.
+- Spring reads `client.p12` only at startup: after replacing the certificate, restart the app.
 
 ## Build
 
 ```bash
-mvn verify    # JDK 21+
+mvn verify    # JDK 21+; integration tests use Testcontainers (Vault, PostgreSQL)
 ```
 
 Releases: create a GitHub release with tag `vX.Y.Z`. The `Publish` workflow then deploys to GitHub Packages.
